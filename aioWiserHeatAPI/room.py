@@ -22,6 +22,10 @@ from .const import (
 from .devices import _WiserDeviceCollection
 from .helpers.misc import is_value_in_list
 from .helpers.temp import _WiserTemperatureFunctions as tf
+from .passive_contract import (
+    PassiveFact, _bound, _configuration_loaded, _origin, _provider_bound,
+    _room_evidence, passive_room_evidence, set_passive_room_evidence,
+)
 from .rest_controller import WiserRestActionEnum, _WiserRestController
 from .schedule import _WiserSchedule, _WiserScheduleCollection
 
@@ -154,15 +158,63 @@ class _WiserRoom(object):
 
     @property
     def passive_mode_lower_temp(self) -> float:
+        cached = passive_room_evidence(self)
+        if cached is not None:
+            if cached.get("build"):
+                return self._passive_lower_fact(cached["upper"], cached["limiter"]).value
+            if "lower" in cached:
+                if cached["lower"].valid is not False:
+                    return cached["lower"].value
+                if cached["lower"]._invalid_provider:
+                    return self._passive_lower_fact(
+                        self.passive_mode_upper_temp, cached["limiter"], skip_provider=True
+                    ).value
+                if _bound(cached["lower"].value).valid:
+                    if cached["lower"].source == "away" and self.is_away_mode:
+                        return cached["lower"].value
+                    upper = cached["upper"]
+                    if (upper.valid is not False or upper.source not in ("static", "default")
+                            or upper._invalid_provider):
+                        native_upper = self.passive_mode_upper_temp
+                        return self._cap_lower(cached["lower"].value, native_upper,
+                                               False, "unknown", False).value
+                    if isinstance(upper.value, bool):
+                        return cached["lower"].value
+                upper = self.passive_mode_upper_temp
+                return self._passive_lower_fact(
+                    upper, cached["limiter"], skip_provider=True
+                ).value
+            if "native_lower" in cached:
+                return cached["native_lower"]
+            value = self._passive_lower_fact().value
+            cached["native_lower"] = value
+            return value
+        return self._passive_lower_fact().value
+
+    def _room_configuration_available(self) -> bool:
+        config = getattr(self._wiser_rest_controller, "_extra_config", None)
+        available = getattr(config, "room_config_available", None)
+        return not callable(available) or available(self.id)
+
+    def _passive_lower_fact(self, upper=None, limiter=None, snapshot=False,
+                            skip_provider=False) -> PassiveFact:
+        params = self._wiser_rest_controller._api_parameters
+        upper_read = upper is not None
         if self.is_passive_mode and self.is_away_mode:
-            return (
-                self._wiser_rest_controller._api_parameters.away_mode_target_temperature
-                if self._passive_uses_temperature_limiter
-                else TEMP_MINIMUM
-            )
-        provider = (
-            self._wiser_rest_controller._api_parameters.passive_mode_lower_temp_provider
-        )
+            if limiter is None:
+                limiter_value = self._passive_uses_temperature_limiter
+                limiter_known = True
+            else:
+                limiter_value = limiter.value is True
+                limiter_known = (limiter.value is not None or
+                                 params.passive_mode_temperature_limiter_provider is None)
+            value = (params.away_mode_target_temperature if limiter_value else TEMP_MINIMUM)
+            confirmed = _bound(value).valid and limiter_known and _origin(self).reported
+            return _bound(value, reported=False, source="away", confirmed=confirmed)
+        provider = params.passive_mode_lower_temp_provider
+        provider_failed = False
+        if skip_provider:
+            provider = None
         if (
             provider is not None
             and self.is_passive_mode
@@ -171,40 +223,165 @@ class _WiserRoom(object):
         ):
             try:
                 scheduled_lower = provider(self)
-                if scheduled_lower is not None:
-                    return min(float(scheduled_lower), self.passive_mode_upper_temp)
+                supplied = _provider_bound(scheduled_lower, snapshot=snapshot,
+                                           away=self.is_away_mode)
+                if supplied.valid is False and scheduled_lower is not None:
+                    _LOGGER.warning("Invalid scheduled Passive Mode lower temperature for %s",
+                                    self.name)
+                if isinstance(scheduled_lower, PassiveFact) and supplied.valid is False:
+                    if snapshot:
+                        return supplied
+                    if not _bound(supplied.value).valid:
+                        scheduled_lower = None
+                if supplied.valid is False and scheduled_lower is not None:
+                    if not snapshot:
+                        scheduled_lower = None
+                if scheduled_lower is not None and not (
+                    snapshot and not supplied.valid
+                ):
+                    value = supplied.value if isinstance(supplied.value, (int, float)) else None
+                    if not snapshot or not isinstance(scheduled_lower, PassiveFact):
+                        value = float(scheduled_lower.value if isinstance(
+                            scheduled_lower, PassiveFact) else scheduled_lower)
+                    if upper is None:
+                        upper = self.passive_mode_upper_temp
+                        upper_read = True
+                    return self._cap_lower(
+                        value, upper, supplied.reported, supplied.source,
+                        supplied.confirmed if not snapshot else
+                        supplied.confirmed is True and _origin(self).reported,
+                        snapshot=snapshot,
+                    )
+                if snapshot and supplied.valid is False and scheduled_lower is not None:
+                    return supplied
             except Exception:
+                provider_failed = True
                 _LOGGER.warning(
                     "Ignoring invalid scheduled Passive Mode lower temperature for %s",
                     self.name,
                     exc_info=True,
                 )
+                if snapshot:
+                    return PassiveFact(None, False, "unknown", False, False)
+        if upper is None and not upper_read:
+            upper = self.passive_mode_upper_temp
         if self._extra_config and "min" in self._extra_config:
-            return min(self._extra_config["min"], self.passive_mode_upper_temp)
-        return min(
-            self._default_extra_config["min"], self.passive_mode_upper_temp
-        )
+            value = self._extra_config["min"]
+            source = "static"
+            configuration = _configuration_loaded(self._wiser_rest_controller)
+            unavailable = configuration.reported and configuration.value is False
+            reported = value is not None and not unavailable
+            confirmed = (not provider_failed and _bound(value).valid and not unavailable
+                         and _origin(self).reported
+                         and self._room_configuration_available())
+        else:
+            value = self._default_extra_config["min"]
+            source = "default"
+            reported = False
+            confirmed = (not provider_failed and
+                         _configuration_loaded(self._wiser_rest_controller).value is True
+                         and _origin(self).reported and self._room_configuration_available())
+        return self._cap_lower(value, upper, reported, source, confirmed, snapshot=snapshot)
+
+    @staticmethod
+    def _cap_lower(value, upper, reported, source, confirmed, snapshot=False):
+        if isinstance(upper, PassiveFact):
+            bound = upper
+            upper = bound.value
+        else:
+            bound = _bound(upper)
+        if snapshot and not _bound(value).valid:
+            return _bound(value, reported=reported, source=source, confirmed=False)
+        if snapshot and bound.valid is False:
+            return PassiveFact(value, reported, source, False, False)
+        try:
+            if value > upper:
+                if isinstance(bound.source, str):
+                    source = bound.source if bound.source in (
+                        "schedule", "ha_user_range", "static", "default", "away"
+                    ) else "unknown"
+                else:
+                    source = "unknown"
+                reported = bound.reported
+                confirmed = (bound.confirmed is True and source != "unknown"
+                             and confirmed is not False)
+                value = upper
+        except (TypeError, ValueError):
+            if not snapshot:
+                raise
+        return _bound(value, reported=reported, source=source, confirmed=confirmed)
 
     @property
     def passive_mode_upper_temp(self) -> float:
+        cached = passive_room_evidence(self)
+        if cached is not None:
+            if cached.get("build"):
+                if cached["upper"].valid is not False:
+                    return cached["upper"].value
+                return self._passive_upper_fact(cached["limiter"], skip_provider=True).value
+            if "upper" in cached:
+                if cached["upper"].valid is False:
+                    return self._passive_upper_fact(cached["limiter"], skip_provider=True).value
+                return cached["upper"].value
+            if "native_upper" in cached:
+                return cached["native_upper"]
+            value = self._passive_upper_fact().value
+            cached["native_upper"] = value
+            return value
+        return self._passive_upper_fact().value
+
+    def _passive_upper_fact(self, limiter=None, snapshot=False, skip_provider=False) -> PassiveFact:
         if self.is_passive_mode and self.is_away_mode:
             away_temperature = (
                 self._wiser_rest_controller._api_parameters.away_mode_target_temperature
             )
-            if not self._passive_uses_temperature_limiter:
-                return away_temperature
-            return max(away_temperature, self._passive_mode_home_upper_temp)
-        return self._passive_mode_home_upper_temp
+            if limiter is None:
+                limiter = self._passive_uses_temperature_limiter
+            else:
+                if (limiter.value is None and
+                        self._wiser_rest_controller._api_parameters.passive_mode_temperature_limiter_provider
+                        is not None and snapshot):
+                    return PassiveFact(None, False, "away", False, False)
+                limiter = limiter.value is True
+            if not limiter:
+                return _bound(away_temperature, reported=False, source="away",
+                              confirmed=_origin(self).reported and _bound(away_temperature).valid)
+            home = self._passive_mode_home_upper_fact(snapshot=snapshot, skip_provider=skip_provider)
+            if not _bound(away_temperature).valid:
+                return PassiveFact(away_temperature, False, "away", False, False)
+            if snapshot and home.valid is False:
+                return home
+            try:
+                value = max(away_temperature, home.value)
+            except (TypeError, ValueError):
+                if not snapshot:
+                    raise
+                value = None
+            return _bound(value, reported=home.reported, source=home.source,
+                          confirmed=home.confirmed is True and _bound(value).valid
+                          and _bound(away_temperature).valid)
+        return self._passive_mode_home_upper_fact(snapshot=snapshot, skip_provider=skip_provider)
 
     @property
     def _passive_uses_temperature_limiter(self) -> bool:
         """Return the strategy for Auto or Manual Passive control."""
+        cached = passive_room_evidence(self)
+        if cached is not None and cached.get("limiter_read"):
+            return cached["limiter"].value is True
         provider = (
             self._wiser_rest_controller._api_parameters.passive_mode_temperature_limiter_provider
         )
         if provider is not None:
             try:
-                return bool(provider(self))
+                value = provider(self)
+                if isinstance(value, PassiveFact):
+                    value = (value.value is True if value.valid is not False
+                             and value.confirmed is not False else False)
+                else:
+                    value = bool(value)
+                if cached is not None:
+                    cached.update(limiter=PassiveFact(value, False), limiter_read=True)
+                return value
             except Exception:
                 _LOGGER.warning(
                     "Ignoring invalid Passive Mode temperature limiter for %s",
@@ -215,9 +392,14 @@ class _WiserRoom(object):
 
     @property
     def _passive_mode_home_upper_temp(self) -> float:
+        return self._passive_mode_home_upper_fact().value
+
+    def _passive_mode_home_upper_fact(self, snapshot=False, skip_provider=False) -> PassiveFact:
         provider = (
             self._wiser_rest_controller._api_parameters.passive_mode_upper_temp_provider
         )
+        if skip_provider:
+            provider = None
         if (
             self.is_passive_mode
             and self.mode == WiserHeatingModeEnum.auto.value
@@ -227,16 +409,72 @@ class _WiserRoom(object):
                 try:
                     override_upper = provider(self)
                     if override_upper is not None:
-                        return float(override_upper)
+                        supplied = _provider_bound(override_upper, snapshot=snapshot,
+                                                   away=self.is_away_mode)
+                        if supplied.valid is False:
+                            _LOGGER.warning("Invalid Passive Mode upper temperature override for %s",
+                                            self.name)
+                            if snapshot:
+                                return supplied
+                            override_upper = None
+                        if isinstance(override_upper, PassiveFact):
+                            return _bound(float(supplied.value),
+                                          reported=supplied.reported,
+                                          source=supplied.source,
+                                          confirmed=supplied.confirmed is True
+                                          and supplied.reported is True
+                                          and _origin(self).reported)
+                        if override_upper is not None and not isinstance(override_upper, PassiveFact):
+                            return supplied
                 except Exception:
                     _LOGGER.warning(
                         "Ignoring invalid Passive Mode upper temperature override for %s",
                         self.name,
                         exc_info=True,
                     )
-            return self.schedule.current_setting
+                    if snapshot:
+                        return PassiveFact(None, False, "unknown", False, False)
+            value = self.schedule.current_setting
+            data = getattr(self.schedule, "_schedule_data", None)
+            if isinstance(data, dict) and (
+                "CurrentSetpoint" not in data or data["CurrentSetpoint"] is None
+            ):
+                return _bound(value, reported=False, source="schedule", confirmed=False) if not snapshot else (
+                    PassiveFact(value, False, "schedule", False, False))
+            return _bound(value, reported=isinstance(data, dict),
+                          source="schedule", confirmed=_origin(self).reported
+                          and _bound(value).valid)
         else:
-            return self.configured_passive_mode_upper_temp
+            value = self.configured_passive_mode_upper_temp
+            configuration = _configuration_loaded(self._wiser_rest_controller)
+            unavailable = configuration.reported and configuration.value is False
+            configured = isinstance(self._extra_config, dict) and "max" in self._extra_config
+            reported = (configured and not unavailable
+                        and self._room_configuration_available() and value is not None)
+            return _bound(value, reported=reported,
+                          source="static" if configured else "default",
+                          confirmed=_bound(value).valid and (reported or
+                          (_configuration_loaded(self._wiser_rest_controller).value is True
+                           and self._room_configuration_available()))
+                          and _origin(self).reported
+                          and self._room_configuration_available())
+
+    def passive_mode_bounds(self, limiter: PassiveFact,
+                            skip_providers=False) -> tuple[PassiveFact, PassiveFact]:
+        """Read effective bounds once, reusing the snapshot's Limiter evidence."""
+        upper = self._passive_upper_fact(limiter, snapshot=True, skip_provider=skip_providers)
+        token = set_passive_room_evidence(self, {"build": True, "upper": upper,
+                                                "limiter": limiter})
+        try:
+            lower = self._passive_lower_fact(upper, limiter, snapshot=True,
+                                             skip_provider=skip_providers)
+        finally:
+            _room_evidence.reset(token)
+        if not upper.valid and not (lower.source == "away" and self.is_away_mode
+                                    and limiter.value is True):
+            lower = PassiveFact(lower.value, lower.reported, lower.source,
+                                False, False, _invalid_provider=lower._invalid_provider)
+        return lower, upper
 
     @property
     def configured_passive_mode_upper_temp(self) -> float:

@@ -4,7 +4,7 @@ import asyncio
 import enum
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Optional
 from urllib.parse import urlparse
@@ -30,6 +30,26 @@ from .exceptions import (
     WiserHubRESTError,
 )
 from .helpers.extra_config import _WiserExtraConfig
+from .passive_contract import (
+    PassiveFact,
+    PassivePolicy,
+    PassiveWriteOutcome,
+    _PassivePolicyChannels,
+    opted_in_channels,
+    record_passive_write_attempt,
+)
+
+
+class _WiserHubInvalidResponse(WiserHubRESTError):
+    """The hub answered, but did not provide a usable response."""
+
+    passive_uncertain = True
+
+
+class _WiserHubUncertainResponse(WiserHubRESTError):
+    """A hub/server error does not establish explicit refusal."""
+
+    passive_uncertain = True
 
 
 @dataclass
@@ -46,6 +66,28 @@ class WiserAPIParams:
     opentherm_ever_connected: bool = False
     passive_mode_disable_when_away: bool = False
     away_mode_target_temperature: float = 5.0
+    passive_mode_policy: PassivePolicy | None = None
+    _passive_mode_write_results: dict[int, PassiveWriteOutcome] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    @property
+    def passive_policy(self):
+        """Alias for integrations that refer to the policy without the mode prefix."""
+        return self.passive_mode_policy
+
+    @passive_policy.setter
+    def passive_policy(self, value):
+        self.passive_mode_policy = value
+
+    @property
+    def passive_mode_write_results(self) -> dict[int, PassiveWriteOutcome]:
+        """Latest policy pass's room results; replaced, never mutated, per pass."""
+        return self._passive_mode_write_results
+
+    @property
+    def passive_write_results(self) -> dict[int, PassiveWriteOutcome]:
+        return self.passive_mode_write_results
 
 
 # Connection info class
@@ -87,6 +129,10 @@ class _WiserRestController(object):
         self._hub_name = None
         self._extra_config_file = None
         self._extra_config: _WiserExtraConfig = None
+        self._passive_policy_channels = None
+        self._passive_hub_type = PassiveFact()
+        self._passive_configuration_loaded = PassiveFact()
+        self._passive_policy_skip_capture = False
 
         self._last_exception = None
         self._tls_verification: bool | aiohttp.Fingerprint = False
@@ -145,21 +191,34 @@ class _WiserRestController(object):
                 # if json error try http1.1
                 _LOGGER.debug("%s. Retrying in %.1fs", ex, REST_RETRY_BACKOFF[i])
                 self._last_exception = ex
+                record_passive_write_attempt(
+                    PassiveWriteOutcome.UNKNOWN
+                    if getattr(ex, "passive_uncertain", False)
+                    else PassiveWriteOutcome.REFUSED
+                )
                 http_version = aiohttp.HttpVersion11
             except WiserHubResponseError as ex:
                 # If response error try http1.0
                 _LOGGER.debug("%s. Retrying in %.1fs", ex, REST_RETRY_BACKOFF[i])
                 self._last_exception = ex
+                record_passive_write_attempt(PassiveWriteOutcome.UNKNOWN)
                 http_version = aiohttp.HttpVersion10
             except WiserHubConnectionError as ex:
                 # Connection timed out or failed.  Try it again
                 _LOGGER.debug("%s. Retrying in %.1fs", ex, REST_RETRY_BACKOFF[i])
                 self._last_exception = ex
+                record_passive_write_attempt(PassiveWriteOutcome.UNKNOWN)
+            except WiserHubAuthenticationError as ex:
+                _LOGGER.debug("%s. Retrying in %.1fs", ex, REST_RETRY_BACKOFF[i])
+                self._last_exception = ex
+                record_passive_write_attempt(PassiveWriteOutcome.REFUSED)
             except Exception as ex:
                 # Unknown error
                 _LOGGER.debug("%s. Retrying in %.1fs", ex, REST_RETRY_BACKOFF[i])
                 self._last_exception = ex
+                record_passive_write_attempt(PassiveWriteOutcome.UNKNOWN)
             else:
+                record_passive_write_attempt(PassiveWriteOutcome.ACCEPTED)
                 return response
 
         raise WiserHubConnectionError(self._last_exception)
@@ -240,7 +299,7 @@ class _WiserRestController(object):
                                     self.remove_control_characters(response),
                                 )
                             except json.decoder.JSONDecodeError as ex:
-                                raise WiserHubRESTError(
+                                raise _WiserHubInvalidResponse(
                                     f"""JSON decoding error from {url}. Error is - {ex}.
                                     Data is - {content}""",
                                 ) from ex
@@ -316,8 +375,15 @@ class _WiserRestController(object):
             response, response_body
         ):
             self.use_https = True
-            raise WiserHubRESTError(
+            raise _WiserHubUncertainResponse(
                 f"Hub requires HTTPS for REST API requests to {url}"
+            )
+
+        if raise_for_endpoint_error and (300 <= status < 400 or status >= 500):
+            raise _WiserHubUncertainResponse(
+                f"Unknown error communicating with Wiser Hub "
+                f"{self._wiser_connection_info.host} for url {url} with data {data}. "
+                f"Error code is: {status}"
             )
 
         if status == 400:
@@ -346,27 +412,58 @@ class _WiserRestController(object):
 
     async def get_hub_data(self, url: str, raise_for_endpoint_error: bool = True):
         """Get data from hub"""
-        return await self._do_hub_action(
+        is_domain = url == WISERHUBDOMAIN
+        if is_domain:
+            if not self._passive_policy_skip_capture:
+                self._passive_hub_type = PassiveFact()
+                self._passive_policy_channels = None
+                policy = self._api_parameters.passive_mode_policy
+                if policy is not None:
+                    try:
+                        ids = opted_in_channels(policy)
+                    except Exception:
+                        _LOGGER.warning("Unable to read passive policy channels", exc_info=True)
+                        ids = None
+                    self._passive_policy_channels = _PassivePolicyChannels(policy, ids)
+        data = await self._do_hub_action(
             WiserRestActionEnum.GET,
             url,
             raise_for_endpoint_error=raise_for_endpoint_error,
         )
+        if is_domain and not self._passive_policy_skip_capture and isinstance(data, dict):
+            system = data.get("System")
+            boiler = system.get("BoilerSettings") if isinstance(system, dict) else None
+            if isinstance(boiler, dict) and "ControlType" in boiler:
+                value = boiler["ControlType"]
+                self._passive_hub_type = PassiveFact(value, value is not None)
+        return data
 
     async def get_extra_config_data(self):
         # Load extra config file
 
         if self._extra_config_file:
+            self._passive_configuration_loaded = PassiveFact(False, True)
             try:
                 self._extra_config = _WiserExtraConfig(
                     self._extra_config_file, self._hub_name.lower()
                 )
                 await self._extra_config.async_load_config()
+                self._passive_configuration_loaded = PassiveFact(
+                    self._extra_config.loaded is True, True
+                )
+                if self._extra_config.loaded is False:
+                    _LOGGER.error(
+                        "Your config file is corrupted and needs to be fixed "
+                        "to maintain all the functionality of this integration."
+                    )
             except WiserExtraConfigError:
                 _LOGGER.error(
                     "Your config file is corrupted and needs to be fixed "
                     "to maintain all the functionality of this integration."
                 )
                 self._extra_config = None
+        else:
+            self._passive_configuration_loaded = PassiveFact(False, False)
 
     async def _send_command(
         self,

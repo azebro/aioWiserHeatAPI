@@ -150,7 +150,13 @@ class WiserAPI:
                 self._wiser_rest_controller, self.heating_channels
             )
             if await automations.run_automations():
-                await self._build_objects()
+                controller = self._wiser_rest_controller
+                previous = controller._passive_policy_skip_capture
+                controller._passive_policy_skip_capture = True
+                try:
+                    await self._build_objects()
+                finally:
+                    controller._passive_policy_skip_capture = previous
 
     async def get_hub_data(self) -> dict[str, Any]:
         """Get data from hub."""
