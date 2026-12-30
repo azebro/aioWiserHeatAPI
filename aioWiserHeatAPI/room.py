@@ -483,10 +483,10 @@ class _WiserRoom(object):
             return self._extra_config["max"]
         return self._default_extra_config["max"]
 
-    async def set_passive_mode(self, enable: bool):
+    async def set_passive_mode(self, enable: bool, *, send_target: bool = True):
         if await self._update_extra_config("passive_mode", enable):
             await self._get_extra_config()
-            if not self.is_away_mode:
+            if send_target and not self.is_away_mode:
                 # Set to min of temp range when initialised
                 if (
                     enable

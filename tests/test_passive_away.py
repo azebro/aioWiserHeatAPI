@@ -105,3 +105,24 @@ class PassiveAwayTest(unittest.IsolatedAsyncioTestCase):
         )
         await _WiserHeatingChannelAutomations(self.controller, channels).run_automations()
         self.room.set_target_temperature.assert_not_awaited()
+
+    async def test_set_passive_mode_can_save_without_sending_target(self):
+        config = {"passive_mode": False, "min": 16, "max": 22}
+        self.controller._extra_config = SimpleNamespace(
+            config=lambda *_: config.copy(),
+            async_update_config=AsyncMock(side_effect=lambda section, room, value:
+                                           config.update(value) or True),
+        )
+        self.room._data["SetpointOrigin"] = "FromSchedule"
+        self.room._schedule = None
+        await self.room.set_passive_mode(True, send_target=False)
+        self.assertTrue(config["passive_mode"])
+        self.room.set_target_temperature.assert_not_awaited()
+        await self.room.set_passive_mode(True)
+        self.room.set_target_temperature.assert_awaited_once_with(16)
+        self.room.set_target_temperature.reset_mock()
+        self.room._mode = "Manual"
+        await self.room.set_passive_mode(False)
+        self.assertFalse(config["passive_mode"])
+        self.room.set_target_temperature.assert_awaited_once_with(
+            self.room.stored_manual_target_temperature)
