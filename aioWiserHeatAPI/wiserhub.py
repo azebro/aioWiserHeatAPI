@@ -319,13 +319,12 @@ class WiserAPI:
                 )
 
                 # Schedules Collection
-                if self._schedule_data or self._schedules is None:
-                    self._schedules = _WiserScheduleCollection(
-                        self._wiser_rest_controller,
-                        self._schedule_data,
-                        self._system.sunrise_times,
-                        self._system.sunset_times,
-                    )
+                self._schedules = _WiserScheduleCollection(
+                    self._wiser_rest_controller,
+                    self._schedule_data,
+                    self._system.sunrise_times,
+                    self._system.sunset_times,
+                )
 
                 # Devices Collection
                 self._devices = _WiserDeviceCollection(
@@ -342,15 +341,14 @@ class WiserAPI:
 
                 # Rooms Collection
                 room_data = self._domain_data.get("Room", [])
-                if room_data or self._rooms is None:
-                    self._rooms = _WiserRoomCollection(
-                        self._wiser_rest_controller,
-                        room_data,
-                        self._schedules.get_by_type(WiserScheduleTypeEnum.heating),
-                        self._devices,
-                        self._enable_automations,
-                        self._system.opentherm,
-                    )
+                self._rooms = _WiserRoomCollection(
+                    self._wiser_rest_controller,
+                    room_data,
+                    self._schedules.get_by_type(WiserScheduleTypeEnum.heating),
+                    self._devices,
+                    self._enable_automations,
+                    self._system.opentherm,
+                )
 
                 # Hot Water
                 if self._domain_data.get("HotWater"):

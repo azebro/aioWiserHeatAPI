@@ -73,6 +73,36 @@ class Policy:
 
 
 class PassiveContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_incomplete_releases_old_schedules_and_rooms_but_keeps_freshness(self):
+        from aioWiserHeatAPI.const import WISERHUBSCHEDULES, WiserScheduleTypeEnum
+        api = WiserAPI("offline", "secret")
+        data = {
+            "System": {"UnixTime": 1}, "Tariffs": {"present": True}, "Device": [],
+            "HeatingChannel": [{"id": 1, "RoomIds": [1]}],
+            "Room": [{"id": 1, "Name": "Passive", "Mode": "Auto"}],
+        }
+        schedules = {"Heating": [{"id": 1, "Name": "Old", "Type": "Heating"}]}
+        api._wiser_rest_controller._extra_config = SimpleNamespace(config=lambda *_: {})
+        api._wiser_rest_controller.get_extra_config_data = AsyncMock()
+        async def transport(action, url, data=None, *args, **kwargs):
+            if url == WISERHUBDOMAIN:
+                return copy.deepcopy(state)
+            if url == WISERHUBSCHEDULES:
+                return copy.deepcopy(schedules)
+            return {"Station": {"NetworkInterface": {"HostName": "offline"}}}
+        api._wiser_rest_controller._execute_request = AsyncMock(side_effect=transport)
+        state = copy.deepcopy(data)
+        await api.read_hub_data()
+        self.assertIsNotNone(api.rooms.get_by_id(1))
+        self.assertIsNotNone(api.schedules.get_by_id(WiserScheduleTypeEnum.heating, 1))
+        schedules = {}
+        state = copy.deepcopy(data)
+        state.pop("Room")
+        await api.read_hub_data()
+        self.assertFalse(api._wiser_rest_controller._passive_snapshot_fresh)
+        self.assertIsNone(api.schedules.get_by_id(WiserScheduleTypeEnum.heating, 1))
+        self.assertIsNone(api.rooms.get_by_id(1))
+
     async def test_optional_sending_vetoes_only_policy_writes(self):
         passive = room(1)
         class SendingPolicy(Policy):

@@ -150,7 +150,8 @@ successful change in memory and on disk. Existing room objects see successful
 settings changes immediately, including stored manual temperatures; a rejected
 edit leaves the last successful settings in place.
 `fresh` is `False` when a successful read lacks network data, schedules, rooms
-or heating channels; old room/channel objects are retained where available.
+or heating channels; old schedules and rooms are not retained, but existing
+channel objects are retained where available.
 An optional `sending(room_id, target)` async context manager may yield `False`
 to veto a policy room write (`NOT_SENT`); base and limiter writes do not call it.
 
