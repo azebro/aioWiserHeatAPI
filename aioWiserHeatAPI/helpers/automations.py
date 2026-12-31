@@ -617,6 +617,17 @@ class _WiserHeatingChannelAutomations:
 
     async def _write_policy_room(self, room, target, failed, channel_id,
                                  cancel_uplifts=True):
+        policy = getattr(self._wiser_rest_controller._api_parameters, "passive_mode_policy", None)
+        sending = getattr(policy, "sending", None)
+        if sending is not None:
+            async with sending(room.id, target) as allowed:
+                if not allowed:
+                    self._pending_write_results[room.id] = PassiveWriteOutcome.NOT_SENT
+                    return False
+                return await self._send_policy_room(room, target, failed, channel_id, cancel_uplifts)
+        return await self._send_policy_room(room, target, failed, channel_id, cancel_uplifts)
+
+    async def _send_policy_room(self, room, target, failed, channel_id, cancel_uplifts):
         attempts = []
         token = _write_attempts.set(attempts)
         try:

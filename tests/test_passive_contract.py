@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+from contextlib import asynccontextmanager
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -72,6 +73,20 @@ class Policy:
 
 
 class PassiveContractTest(unittest.IsolatedAsyncioTestCase):
+    async def test_optional_sending_vetoes_only_policy_writes(self):
+        passive = room(1)
+        class SendingPolicy(Policy):
+            @asynccontextmanager
+            async def sending(self, room_id, target):
+                self.seen = (room_id, target)
+                yield False
+        policy = SendingPolicy((1,), {1: PassiveDecision(PassiveOutcome.UPLIFT)})
+        auto = automation(policy, channels([1], rooms=[passive]))
+        self.assertFalse(await auto.run_automations())
+        self.assertEqual(policy.seen, (1, 17.5))
+        passive.set_target_temperature.assert_not_awaited()
+        self.assertEqual(auto.passive_write_results, {1: PassiveWriteOutcome.NOT_SENT})
+
     async def test_no_policy_preserves_base_targets_and_channel_room_order(self):
         first, second, third = room(1), room(2), room(3, target=18)
         source = room(4, passive=False, demand=20)

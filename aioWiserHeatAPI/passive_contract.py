@@ -99,6 +99,7 @@ class PassiveSnapshot:
     hub_type: PassiveFact = field(default_factory=PassiveFact)
     hub_passive_mode: PassiveFact = field(default_factory=PassiveFact)
     passive_configuration_loaded: PassiveFact = field(default_factory=PassiveFact)
+    fresh: bool = True
 
     @property
     def passive_mode(self) -> PassiveFact:
@@ -132,6 +133,10 @@ class PassivePolicy(Protocol):
 
     def report_write_results(self, results: Mapping[int, PassiveWriteOutcome]) -> None:
         """Optional observer of the room-by-room results for this pass."""
+        ...
+
+    def sending(self, room_id: int, target: float):
+        """Optional async context manager; false vetoes this policy write."""
         ...
 
 
@@ -430,7 +435,8 @@ def build_passive_snapshot(channels: Any, rooms: Any,
         )
     return PassiveSnapshot(channel_snapshots, room_snapshots, hub_type or PassiveFact(),
                            _hub_passive_mode(controller, rooms),
-                           _configuration_loaded(controller))
+                           _configuration_loaded(controller),
+                           getattr(controller, "_passive_snapshot_fresh", True))
 
 
 def _bound_fact(room: Any, attribute: str) -> PassiveFact:

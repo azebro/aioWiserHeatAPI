@@ -291,6 +291,10 @@ class WiserAPI:
         # Read data from hub
         try:
             await self._get_hub_data()
+            self._wiser_rest_controller._passive_snapshot_fresh = bool(
+                self._domain_data and self._network_data and self._schedule_data
+                and self._domain_data.get("Room") and self._domain_data.get("HeatingChannel")
+            )
 
             # load extra data
             self._wiser_rest_controller._extra_config_file = self._extra_config_file
@@ -315,12 +319,13 @@ class WiserAPI:
                 )
 
                 # Schedules Collection
-                self._schedules = _WiserScheduleCollection(
-                    self._wiser_rest_controller,
-                    self._schedule_data,
-                    self._system.sunrise_times,
-                    self._system.sunset_times,
-                )
+                if self._schedule_data or self._schedules is None:
+                    self._schedules = _WiserScheduleCollection(
+                        self._wiser_rest_controller,
+                        self._schedule_data,
+                        self._system.sunrise_times,
+                        self._system.sunset_times,
+                    )
 
                 # Devices Collection
                 self._devices = _WiserDeviceCollection(
@@ -337,14 +342,15 @@ class WiserAPI:
 
                 # Rooms Collection
                 room_data = self._domain_data.get("Room", [])
-                self._rooms = _WiserRoomCollection(
-                    self._wiser_rest_controller,
-                    room_data,
-                    self._schedules.get_by_type(WiserScheduleTypeEnum.heating),
-                    self._devices,
-                    self._enable_automations,
-                    self._system.opentherm,
-                )
+                if room_data or self._rooms is None:
+                    self._rooms = _WiserRoomCollection(
+                        self._wiser_rest_controller,
+                        room_data,
+                        self._schedules.get_by_type(WiserScheduleTypeEnum.heating),
+                        self._devices,
+                        self._enable_automations,
+                        self._system.opentherm,
+                    )
 
                 # Hot Water
                 if self._domain_data.get("HotWater"):

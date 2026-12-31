@@ -133,6 +133,7 @@ class _WiserRestController(object):
         self._passive_hub_type = PassiveFact()
         self._passive_configuration_loaded = PassiveFact()
         self._passive_policy_skip_capture = False
+        self._passive_snapshot_fresh = True
 
         self._last_exception = None
         self._tls_verification: bool | aiohttp.Fingerprint = False
